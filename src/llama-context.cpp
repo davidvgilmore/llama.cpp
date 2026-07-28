@@ -1051,6 +1051,10 @@ size_t llama_context::pooling_seq_set_data(
 }
 
 void llama_context::pooling_seq_rm(llama_seq_id seq_id) {
+    if (cparams.pooling_type != LLAMA_POOLING_TYPE_MEAN_CUMULATIVE) {
+        return;
+    }
+
     embd_seq_cumulative.erase(seq_id);
     embd_seq.erase(seq_id);
 }
@@ -2205,6 +2209,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         // The backend copies above are asynchronous. Wait once, after every
         // ubatch has succeeded, then update the accumulator transactionally.
         synchronize();
+        output_reorder();
         if (!accumulate_cumulative_pooling(balloc->get_batch())) {
             LLAMA_LOG_ERROR("%s: failed to update cumulative mean pooling state\n", __func__);
             return -3;
@@ -2412,8 +2417,9 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
-    const uint64_t n_vocab = model.vocab.n_tokens();
-    const uint64_t n_embd  = model.hparams.n_embd;
+    const uint64_t n_vocab    = model.vocab.n_tokens();
+    const uint64_t n_embd     = model.hparams.n_embd;
+    const uint64_t n_embd_out = model.hparams.n_embd_out();
 
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
@@ -2426,14 +2432,14 @@ void llama_context::output_reorder() {
         }
 
         if (embd.size > 0) {
-            for (uint64_t k = 0; k < n_embd; k++) {
-                std::swap(embd.data[i0*n_embd + k], embd.data[i1*n_embd + k]);
+            for (uint64_t k = 0; k < n_embd_out; k++) {
+                std::swap(embd.data[i0*n_embd_out + k], embd.data[i1*n_embd_out + k]);
             }
         }
 
         if (embd_nextn.size > 0) {
-            for (uint64_t k = 0; k < n_embd; k++) {
-                std::swap(embd_nextn.data[i0*n_embd + k], embd_nextn.data[i1*n_embd + k]);
+            for (uint64_t k = 0; k < n_embd_out; k++) {
+                std::swap(embd_nextn.data[i0*n_embd_out + k], embd_nextn.data[i1*n_embd_out + k]);
             }
         }
 

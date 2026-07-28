@@ -89,6 +89,100 @@ bool decode_and_check(llama_context *                  ctx,
     return true;
 }
 
+bool decode_reordered_sequences(llama_context * ctx, const std::vector<llama_token> & tokens, size_t dimension) {
+    batch_owner owner(4, 1);
+    owner.batch.n_tokens = 4;
+    for (int32_t i = 0; i < owner.batch.n_tokens; ++i) {
+        owner.batch.token[i]     = tokens[i];
+        owner.batch.pos[i]       = i / 2;
+        owner.batch.n_seq_id[i]  = 1;
+        owner.batch.seq_id[i][0] = i % 2;
+        owner.batch.logits[i]    = 1;
+    }
+
+    if (llama_decode(ctx, owner.batch) != 0) {
+        return expect(false, "reordered multi-sequence decode failed");
+    }
+
+    std::vector<float> manual_sum[2] = {
+        std::vector<float>(dimension, 0.0f),
+        std::vector<float>(dimension, 0.0f),
+    };
+    for (int32_t i = 0; i < owner.batch.n_tokens; ++i) {
+        const float * embedding = llama_get_embeddings_ith(ctx, i);
+        if (!expect(embedding != nullptr, "missing reordered token embedding")) {
+            return false;
+        }
+        const llama_seq_id seq_id = i % 2;
+        for (size_t component = 0; component < dimension; ++component) {
+            manual_sum[seq_id][component] += embedding[component];
+        }
+    }
+
+    for (llama_seq_id seq_id = 0; seq_id < 2; ++seq_id) {
+        if (!expect(llama_pooling_seq_get_count(ctx, seq_id) == 2, "reordered sequence count drifted")) {
+            return false;
+        }
+        const float * mean = llama_get_embeddings_seq(ctx, seq_id);
+        if (!expect(mean != nullptr, "missing reordered sequence embedding")) {
+            return false;
+        }
+        for (size_t component = 0; component < dimension; ++component) {
+            if (!expect(mean[component] == manual_sum[seq_id][component] / 2.0f,
+                        "reordered sequence mean used the wrong output row")) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool check_pooling_remove_is_cumulative_only(llama_model * model, const std::vector<llama_token> & tokens) {
+    llama_context_params context_params = llama_context_default_params();
+    context_params.n_ctx                = 128;
+    context_params.n_batch              = 64;
+    context_params.n_ubatch             = 64;
+    context_params.n_seq_max            = 1;
+    context_params.embeddings           = true;
+    context_params.pooling_type         = LLAMA_POOLING_TYPE_MEAN;
+    context_params.attention_type       = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+    llama_context * ctx                 = llama_init_from_model(model, context_params);
+    if (!expect(ctx != nullptr, "failed to create mean pooling context")) {
+        return false;
+    }
+
+    batch_owner owner(4, 1);
+    owner.batch.n_tokens = 4;
+    for (int32_t i = 0; i < owner.batch.n_tokens; ++i) {
+        owner.batch.token[i]     = tokens[i];
+        owner.batch.pos[i]       = i;
+        owner.batch.n_seq_id[i]  = 1;
+        owner.batch.seq_id[i][0] = 0;
+        owner.batch.logits[i]    = 1;
+    }
+
+    bool ok = expect(llama_decode(ctx, owner.batch) == 0, "mean pooling decode failed");
+    const float * before = llama_get_embeddings_seq(ctx, 0);
+    ok                   = ok && expect(before != nullptr, "missing mean pooled embedding");
+    std::vector<float> expected;
+    if (before != nullptr) {
+        expected.assign(before, before + llama_model_n_embd_out(model));
+    }
+
+    llama_pooling_seq_rm(ctx, 0);
+    const float * after = llama_get_embeddings_seq(ctx, 0);
+    ok                  = ok && expect(after != nullptr, "cumulative cleanup removed ordinary pooled embedding");
+    if (after != nullptr && !expected.empty()) {
+        for (size_t component = 0; component < expected.size(); ++component) {
+            ok = ok && expect(after[component] == expected[component], "ordinary pooled embedding changed");
+        }
+    }
+
+    llama_free(ctx);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -167,8 +261,13 @@ int main(int argc, char ** argv) {
     llama_pooling_seq_rm(ctx, 0);
     ok = ok && expect(llama_pooling_seq_get_count(ctx, 0) == 0, "pooling state removal did not reset the count");
     ok = ok && expect(llama_get_embeddings_seq(ctx, 0) == nullptr, "pooling state removal left a stale mean");
+    llama_pooling_seq_rm(ctx, 1);
+
+    llama_memory_clear(llama_get_memory(ctx), true);
+    ok = ok && decode_reordered_sequences(ctx, tokens, manual_sum.size());
 
     llama_free(ctx);
+    ok = ok && check_pooling_remove_is_cumulative_only(model, tokens);
     llama_model_free(model);
     llama_backend_free();
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
